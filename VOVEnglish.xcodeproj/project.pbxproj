@@ -1,0 +1,16 @@
+{archiveVersion = 1; objectVersion = 56; objects = {
+000000000000000000000001 = {isa = PBXProject; mainGroup = 000000000000000000000002; targets = (000000000000000000000003,); buildConfigurationList = 000000000000000000000004; compatibilityVersion = "Xcode 14.0"; projectDirPath = ""; };
+000000000000000000000002 = {isa = PBXGroup; children = (000000000000000000000006,000000000000000000000007,000000000000000000000008,); sourceTree = "<group>";};
+000000000000000000000003 = {isa = PBXNativeTarget; name = VOVEnglish; productReference = 000000000000000000000007; productType = "com.apple.product-type.application"; buildConfigurationList = 000000000000000000000005; buildPhases = (000000000000000000000009,); buildRules = (); dependencies = ();};
+000000000000000000000006 = {isa = PBXFileReference; path = Radio.swift; lastKnownFileType = sourcecode.swift; sourceTree = "<group>";};
+000000000000000000000007 = {isa = PBXFileReference; path = VOVEnglish.app; explicitFileType = wrapper.application; sourceTree = BUILT_PRODUCTS_DIR;};
+000000000000000000000008 = {isa = PBXFileReference; path = Info.plist; lastKnownFileType = text.plist.xml; sourceTree = "<group>";};
+000000000000000000000009 = {isa = PBXSourcesBuildPhase; files = (000000000000000000000010,); buildActionMask = 2147483647; runOnlyForDeploymentPostprocessing = 0;};
+000000000000000000000010 = {isa = PBXBuildFile; fileRef = 000000000000000000000006;};
+000000000000000000000004 = {isa = XCConfigurationList; buildConfigurations = (000000000000000000000011,000000000000000000000012,); defaultConfigurationName = Release; };
+000000000000000000000011 = {isa = XCBuildConfiguration; name = Debug; buildSettings = { SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; };};
+000000000000000000000012 = {isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; SWIFT_VERSION = 5.0; CLANG_ENABLE_MODULES = YES; };};
+000000000000000000000005 = {isa = XCConfigurationList; buildConfigurations = (000000000000000000000013,000000000000000000000014,); defaultConfigurationName = Release; };
+000000000000000000000013 = {isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = VOVEnglish; INFOPLIST_FILE = Info.plist; PRODUCT_BUNDLE_IDENTIFIER = vn.phamgi.VOVEnglish; TARGETED_DEVICE_FAMILY = 1; CODE_SIGN_STYLE = Automatic; };};
+000000000000000000000014 = {isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_NAME = VOVEnglish; INFOPLIST_FILE = Info.plist; PRODUCT_BUNDLE_IDENTIFIER = vn.phamgi.VOVEnglish; TARGETED_DEVICE_FAMILY = 1; CODE_SIGN_STYLE = Automatic; };};
+}; rootObject = 000000000000000000000001;}
