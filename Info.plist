@@ -14,6 +14,8 @@
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>3</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>VOV English uses on-device speech recognition to create English transcripts so you can read along with podcasts.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
