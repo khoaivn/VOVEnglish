@@ -82,10 +82,16 @@ final class NewsFeed: NSObject, XMLParserDelegate {
 
 import Speech
 extension Episode {
-    var audioFile: URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("vov-audio-" + url.lastPathComponent)
+    static var library: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("BBCNews", isDirectory: true)
     }
+    var folder: URL {
+        Self.library.appendingPathComponent("episode-\(Int(date.timeIntervalSince1970))", isDirectory: true)
+    }
+    var audioFile: URL { folder.appendingPathComponent("audio.mp3") }
+    var transcript: URL { folder.appendingPathComponent("transcript.json") }
+    var progress: URL { folder.appendingPathComponent("parts.json") }
     var playbackURL: URL {
         FileManager.default.fileExists(atPath: audioFile.path) ? audioFile : url
     }
@@ -94,18 +100,64 @@ extension Episode {
 @MainActor
 final class PodcastCache {
     static let shared = PodcastCache()
-    private let key = "latestDownloadedBBC"
+    private let files = FileManager.default
+    private let manifest = Episode.library.appendingPathComponent("latest.json")
     private var checking: Task<Episode?, Never>?
-    private var downloads: [URL: Task<URL, Error>] = [:]
     private var checkedAt = Date.distantPast
     private(set) var latest: Episode?
+    private var playing: URL?
 
     private init() {
-        if let data = UserDefaults.standard.data(forKey: key),
-           let saved = try? JSONDecoder().decode(Episode.self, from: data),
-           saved.playbackURL.isFileURL {
+        if let data = try? Data(contentsOf: manifest),
+           let saved = try? JSONDecoder().decode(Episode.self, from: data), saved.playbackURL.isFileURL {
             latest = saved
+        } else if let data = UserDefaults.standard.data(forKey: "latestDownloadedBBC"),
+                  let saved = try? JSONDecoder().decode(Episode.self, from: data) {
+            let cache = files.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            let name = saved.url.lastPathComponent
+            let audio = cache.appendingPathComponent("vov-audio-" + name)
+            let text = cache.appendingPathComponent("bbc-" + name + ".json.sentences-v4")
+            do {
+                try files.createDirectory(at: saved.folder, withIntermediateDirectories: true)
+                for (source, target) in [(audio, saved.audioFile), (text, saved.transcript),
+                                         (text.appendingPathExtension("parts"), saved.progress)] {
+                    if files.fileExists(atPath: source.path), !files.fileExists(atPath: target.path) {
+                        try files.copyItem(at: source, to: target)
+                    }
+                }
+                if saved.playbackURL.isFileURL { try commit(saved) }
+            } catch { NSLog("BBC migration failed: %@", error.localizedDescription) }
         }
+        if latest != nil { cleanUp() }
+    }
+
+    func retainPlayback(_ episode: Episode?) {
+        playing = episode?.folder
+        cleanUp()
+    }
+
+    private func cleanUp() {
+        guard let latest, latest.playbackURL.isFileURL else { return }
+        let folders = try? files.contentsOfDirectory(at: Episode.library, includingPropertiesForKeys: nil)
+        for folder in folders ?? [] where folder.lastPathComponent.hasPrefix("episode-")
+            && folder.lastPathComponent != latest.folder.lastPathComponent
+            && folder.lastPathComponent != playing?.lastPathComponent {
+            try? files.removeItem(at: folder)
+        }
+        let cache = files.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        for file in (try? files.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)) ?? [] {
+            let name = file.lastPathComponent
+            if name.hasPrefix("vov-audio-") || (name.hasPrefix("bbc-") && name.contains(".json")) {
+                try? files.removeItem(at: file)
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: "latestDownloadedBBC")
+    }
+
+    private func commit(_ episode: Episode) throws {
+        try JSONEncoder().encode(episode).write(to: manifest, options: .atomic)
+        latest = episode
+        cleanUp()
     }
 
     func refresh(force: Bool = false) async -> Episode? {
@@ -113,45 +165,27 @@ final class PodcastCache {
         if !force, Date().timeIntervalSince(checkedAt) < 900, let latest { return latest }
         let job = Task<Episode?, Never> {
             defer { checking = nil }
-            if let news = try? await Episode.latest() {
+            do {
+                let news = try await Episode.latest()
+                guard news.date > (latest?.date ?? .distantPast) else {
+                    checkedAt = Date()
+                    return latest
+                }
+                let (temp, response) = try await URLSession.shared.download(from: news.url)
+                defer { try? files.removeItem(at: temp) }
+                guard (response as? HTTPURLResponse)?.statusCode == 200,
+                      response.mimeType?.hasPrefix("audio/") == true else { throw URLError(.badServerResponse) }
+                try files.createDirectory(at: news.folder, withIntermediateDirectories: true)
+                if files.fileExists(atPath: news.audioFile.path) { try files.removeItem(at: news.audioFile) }
+                try files.moveItem(at: temp, to: news.audioFile)
+                guard try AVAudioFile(forReading: news.audioFile).length > 0 else { throw URLError(.cannotDecodeContentData) }
+                try commit(news)
                 checkedAt = Date()
-                if news.date >= (latest?.date ?? .distantPast) { latest = news }
-            }
-            if let latest { Task { _ = try? await audio(for: latest) } }
+            } catch { NSLog("BBC refresh failed: %@", error.localizedDescription) }
             return latest
         }
         checking = job
         return await job.value
-    }
-
-    func audio(for episode: Episode) async throws -> URL {
-        if episode.playbackURL.isFileURL { return episode.audioFile }
-        if let job = downloads[episode.url] { return try await job.value }
-        let job = Task<URL, Error> {
-            defer { downloads[episode.url] = nil }
-            let (temp, response) = try await URLSession.shared.download(from: episode.url)
-            defer { try? FileManager.default.removeItem(at: temp) }
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  response.mimeType?.hasPrefix("audio/") == true else { throw URLError(.badServerResponse) }
-            let file = episode.audioFile
-            try FileManager.default.moveItem(at: temp, to: file)
-            if latest?.url == episode.url {
-                UserDefaults.standard.set(try JSONEncoder().encode(episode), forKey: key)
-                // Retain the previous episode in case it is still playing.
-                let files = try? FileManager.default.contentsOfDirectory(at: file.deletingLastPathComponent(),
-                    includingPropertiesForKeys: [.contentModificationDateKey])
-                let older = (files ?? []).filter { $0.lastPathComponent.hasPrefix("vov-audio-") && $0 != file }
-                    .sorted { a, b in
-                        let first = try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                        let second = try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                        return (first ?? .distantPast) > (second ?? .distantPast)
-                    }
-                for old in older.dropFirst() { try? FileManager.default.removeItem(at: old) }
-            }
-            return file
-        }
-        downloads[episode.url] = job
-        return try await job.value
     }
 }
 
@@ -159,11 +193,14 @@ private actor Recording {
     let file: AVAudioFile
     init(_ url: URL) throws { file = try AVAudioFile(forReading: url) }
 
-    func next() throws -> URL? {
+    func clip(_ seconds: Range<Int>) throws -> URL? {
         let format = file.processingFormat
-        let remaining = file.length - file.framePosition
+        let first = AVAudioFramePosition(format.sampleRate * Double(seconds.lowerBound))
+        guard first < file.length else { return nil }
+        file.framePosition = first
+        let remaining = file.length - first
         guard remaining > 0 else { return nil }
-        let size = AVAudioFrameCount(min(remaining, AVAudioFramePosition(format.sampleRate * 45)))
+        let size = AVAudioFrameCount(min(remaining, AVAudioFramePosition(format.sampleRate * Double(seconds.count))))
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: size) else {
             throw CocoaError(.fileReadUnknown)
         }
@@ -189,9 +226,120 @@ private actor Recording {
     var duration: Double { Double(file.length) / file.processingFormat.sampleRate }
 }
 
+import NaturalLanguage
+
+struct NewsParagraph: Codable {
+    let start: Int
+    let text: String
+
+    static func group(_ words: [NewsParagraph]) -> [NewsParagraph] {
+        guard !words.isEmpty else { return [] }
+        let text = words.map(\.text).joined(separator: " ")
+        let tokenizer = NLTokenizer(unit: .sentence)
+        tokenizer.setLanguage(.english)
+        tokenizer.string = text
+        // Only split where the sentence tokenizer and final punctuation agree.
+        let spans = text.split(separator: " ")
+        var boundaries: [Int] = []
+        var count = 0
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+            while count < spans.count && spans[count].endIndex <= range.upperBound {
+                count += 1
+            }
+            guard count > 0, count < spans.count,
+                  text[spans[count - 1].endIndex..<range.upperBound].allSatisfy({ $0.isWhitespace }) else { return true }
+            let ending = spans[count - 1].reversed().first { !"”’\"')]}»".contains($0) }
+            if let ending, ".!?…".contains(ending) { boundaries.append(count) }
+            return true
+        }
+        var result: [NewsParagraph] = []
+        var first = 0
+        var cursor = 0
+        while first < words.count {
+            let start = words[first].start
+            var end = words.count
+            if words[words.count - 1].start - start > 35 {
+                var distance = Int.max
+                while cursor < boundaries.count {
+                    let candidate = boundaries[cursor]
+                    let delta = abs(words[candidate].start - start - 30)
+                    if delta > distance { break }
+                    end = candidate
+                    distance = delta
+                    cursor += 1
+                    if words[candidate].start - start >= 30 { break }
+                }
+            }
+            result.append(NewsParagraph(start: start, text: words[first..<end].map(\.text).joined(separator: " ")))
+            first = end
+        }
+        return result
+    }
+
+    static func tokens(_ text: String, clip: Range<Int>, core: Range<Int>, timing: [(Int, Int)]) -> [NewsParagraph] {
+        let words = text.split(whereSeparator: { $0.isWhitespace })
+        var index = 0
+        return words.enumerated().compactMap { i, word in
+            let location = word.startIndex.utf16Offset(in: text)
+            while index + 1 < timing.count && timing[index + 1].0 <= location { index += 1 }
+            let time = (timing.last?.1 ?? 0) > 0 ? timing[index].1 : i * clip.count / words.count
+            let start = clip.lowerBound + time
+            guard core.contains(start) else { return nil }
+            return NewsParagraph(start: start, text: String(word))
+        }
+    }
+
+    // Keep the primary wording. Recover omissions only between matching phrases
+    // at the same time, never by appending a second version of a sentence.
+    static func reconcile(_ primary: [NewsParagraph], _ review: [NewsParagraph]) -> [NewsParagraph] {
+        guard !primary.isEmpty else { return review }
+        guard !review.isEmpty else { return primary }
+        func key(_ word: NewsParagraph) -> String {
+            word.text.lowercased().trimmingCharacters(in: .punctuationCharacters)
+        }
+        let a = primary.map(key)
+        let b = review.map(key)
+        var output: [NewsParagraph] = []
+        var cursor = 0
+        for i in a.indices {
+            if i >= 2, i + 1 < a.count, cursor + 3 < b.count {
+                for j in cursor..<(b.count - 3) where b[j] == a[i - 2] && b[j + 1] == a[i - 1] {
+                    guard abs(review[j + 1].start - primary[i - 1].start) <= 1 else { continue }
+                    let limit = min(b.count - 1, j + 20)
+                    guard let k = ((j + 2)..<limit).first(where: {
+                        b[$0] == a[i] && b[$0 + 1] == a[i + 1] && abs(review[$0].start - primary[i].start) <= 1
+                    }) else { continue }
+                    let extra = review[(j + 2)..<k]
+                    if !extra.isEmpty, extra.first!.start >= primary[i - 1].start,
+                       extra.last!.start <= primary[i].start,
+                       !b[(j + 2)..<k].elementsEqual(a[i..<min(a.count, i + extra.count)]),
+                       !b[(j + 2)..<k].elementsEqual(a[max(0, i - extra.count)..<i]) {
+                        output.append(contentsOf: extra)
+                    }
+                    cursor = k - 1
+                    break
+                }
+            }
+            output.append(primary[i])
+        }
+        return output
+    }
+
+    // A long gap can also be music or silence. Use it to request a second pass.
+    static func gaps(_ words: [NewsParagraph], in range: Range<Int>) -> Int {
+        var previous = range.lowerBound
+        var missing = 0
+        for word in words {
+            missing += max(0, word.start - previous - 4)
+            previous = word.start
+        }
+        return missing + max(0, range.upperBound - previous - 4)
+    }
+}
+
 @MainActor
 final class Captions: ObservableObject {
-    @Published var lines: [String] = []
+    @Published var lines: [NewsParagraph] = []
     @Published var hint = ""
     @Published var position = 0
     private var work: Task<Void, Never>?
@@ -206,13 +354,20 @@ final class Captions: ObservableObject {
         stop()
         lines = []
         position = 0
-        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("bbc-" + episode.url.lastPathComponent + ".json")
-        if let data = try? Data(contentsOf: cache), let saved = try? JSONDecoder().decode([String].self, from: data), !saved.isEmpty {
+        let paragraphCache = episode.transcript
+        if let data = try? Data(contentsOf: paragraphCache),
+           let saved = try? JSONDecoder().decode([NewsParagraph].self, from: data), !saved.isEmpty {
             lines = saved
             hint = "Full transcript ready"
             return
         }
+        let progress = episode.progress
+        var parts = (try? JSONDecoder().decode([Int: [NewsParagraph]].self,
+            from: Data(contentsOf: progress))) ?? [:]
+        func restoredLines() -> [NewsParagraph] {
+            NewsParagraph.group(parts.keys.sorted().flatMap { parts[$0] ?? [] })
+        }
+        lines = restoredLines()
         hint = "Preparing transcript…"
         work = Task {
             let permission = await withCheckedContinuation { continuation in
@@ -229,31 +384,63 @@ final class Captions: ObservableObject {
                 return
             }
             do {
-                hint = "Downloading episode for transcription…"
-                let local = try await PodcastCache.shared.audio(for: episode)
+                let recording = try Recording(episode.audioFile)
+                let duration = Int(ceil(await recording.duration))
                 try Task.checkCancellation()
-                let recording = try Recording(local)
-                let count = max(1, Int(ceil(await recording.duration / 45)))
+                let step = 20
+                let count = (duration + step - 1) / step
                 var missed = 0
-                while let chunk = try await recording.next() {
-                    defer { try? FileManager.default.removeItem(at: chunk) }
+                for part in 0..<count {
                     try Task.checkCancellation()
-                    hint = "Transcribing part \(lines.count + 1) of \(count)…"
-                    var text = ""
-                    for _ in 0..<2 {
-                        text = await recognize(chunk, with: recognizer)
+                    hint = "Transcribing and checking part \(part + 1) of \(count)…"
+                    let start = part * step
+                    let core = start..<min(start + step, duration)
+                    var text = parts[part] ?? []
+                    let saved = text
+                    if text.isEmpty || NewsParagraph.gaps(text, in: core) > 0 || text.count < core.count {
+                        text = try await transcribe(core, recording: recording, duration: duration, recognizer: recognizer)
+                        // A different window length changes the speech recognizer's context.
+                        var review: [NewsParagraph] = []
+                        for lower in stride(from: start, to: core.upperBound, by: 10) {
+                            let subrange = lower..<min(lower + 10, core.upperBound)
+                            let alternate = try await transcribe(subrange, recording: recording,
+                                duration: duration, recognizer: recognizer, padding: 3)
+                            review += alternate
+                        }
+                        let merged = NewsParagraph.reconcile(text, review)
+                        var checked: [NewsParagraph] = []
+                        for lower in stride(from: start, to: core.upperBound, by: 10) {
+                            let range = lower..<min(lower + 10, core.upperBound)
+                            let original = merged.filter { range.contains($0.start) }
+                            let alternate = review.filter { range.contains($0.start) }
+                            let before = NewsParagraph.gaps(original, in: range)
+                            let after = NewsParagraph.gaps(alternate, in: range)
+                            let better = alternate.count > original.count && (after < before ||
+                                (original.count < range.count && after <= before))
+                            checked += better ? alternate : original
+                        }
                         try Task.checkCancellation()
-                        if !text.isEmpty { break }
+                        let oldGaps = NewsParagraph.gaps(saved, in: core)
+                        let newGaps = NewsParagraph.gaps(checked, in: core)
+                        text = !saved.isEmpty && (checked.isEmpty || newGaps > oldGaps ||
+                            (newGaps == oldGaps && checked.count < saved.count)) ? saved : checked
+                        if text.isEmpty || NewsParagraph.gaps(text, in: core) > 0 || text.count < core.count {
+                            missed += 1
+                        }
+                        if !text.isEmpty {
+                            parts[part] = text
+                            lines = restoredLines()
+                            try JSONEncoder().encode(parts).write(to: progress, options: .atomic)
+                        }
                     }
-                    if text.isEmpty { missed += 1 }
-                    lines.append(text.isEmpty ? "[Transcription unavailable]" : text)
                 }
                 try Task.checkCancellation()
                 if missed == 0 && !lines.isEmpty {
                     hint = "Full transcript ready"
-                    try? JSONEncoder().encode(lines).write(to: cache, options: .atomic)
+                    try JSONEncoder().encode(lines).write(to: paragraphCache, options: .atomic)
+                    try? FileManager.default.removeItem(at: progress)
                 } else {
-                    hint = "Parts without a transcript • \(missed)"
+                    hint = "Possible transcript gaps • \(missed) parts"
                 }
             } catch {
                 if !Task.isCancelled { hint = "Couldn’t finish the transcript. Reopen the episode to try again." }
@@ -261,15 +448,24 @@ final class Captions: ObservableObject {
         }
     }
 
-    private func recognize(_ url: URL, with recognizer: SFSpeechRecognizer) async -> String {
+    private func transcribe(_ core: Range<Int>, recording: Recording, duration: Int,
+                            recognizer: SFSpeechRecognizer, padding: Int = 2) async throws -> [NewsParagraph] {
+        try Task.checkCancellation()
+        // Give the recognizer context on both sides, keeping only words in this window.
+        let clip = max(0, core.lowerBound - padding)..<min(duration, core.upperBound + padding)
+        guard let url = try await recording.clip(clip) else { return [] }
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Task.checkCancellation()
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = false
         request.addsPunctuation = true
-        let (stream, output) = AsyncStream<String>.makeStream()
+        let (stream, output) = AsyncStream<[NewsParagraph]>.makeStream()
         let job = recognizer.recognitionTask(with: request) { result, error in
             if let result, result.isFinal {
-                output.yield(result.bestTranscription.formattedString)
+                let transcript = result.bestTranscription
+                let timing = transcript.segments.map { ($0.substringRange.location, Int($0.timestamp)) }
+                output.yield(NewsParagraph.tokens(transcript.formattedString, clip: clip, core: core, timing: timing))
                 output.finish()
             } else if error != nil { output.finish() }
         }
@@ -279,43 +475,64 @@ final class Captions: ObservableObject {
         }
         defer { timeout.cancel(); job.cancel() }
         for await text in stream { return text }
-        return ""
+        return []
+    }
+}
+
+private struct ActiveParagraphBounds: PreferenceKey {
+    static var defaultValue: CGRect = .null
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let bounds = nextValue()
+        if !bounds.isNull { value = bounds }
     }
 }
 
 struct Transcript: View {
     @ObservedObject var captions: Captions
-    @State private var follow = true
+    let follow: Bool
     var body: some View {
+        let current = captions.lines.lastIndex { $0.start <= captions.position }
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Auto transcript").font(.subheadline.bold())
-                Spacer()
-                Button(follow ? "Stop scrolling" : "Follow audio") { follow.toggle() }
-                    .font(.footnote).tint(.mint)
+            if !captions.hint.isEmpty && captions.hint != "Full transcript ready" {
+                Text(captions.hint).font(.caption).foregroundStyle(.secondary)
             }
-            Text(captions.hint).font(.caption).foregroundStyle(.secondary)
             ScrollViewReader { reader in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 16) {
-                        ForEach(captions.lines.indices, id: \.self) { i in
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(String(format: "%02d:%02d", i*45/60, i*45%60))
-                                    .font(.caption.monospacedDigit()).foregroundStyle(.mint)
-                                Text(captions.lines[i]).lineSpacing(5).textSelection(.enabled)
-                                    .foregroundStyle(i == captions.position ? Color.white : Color.white.opacity(0.8))
-                            }.id(i)
+                GeometryReader { viewport in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            ForEach(captions.lines.indices, id: \.self) { i in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    let line = captions.lines[i]
+                                    Text(String(format: "%02d:%02d", line.start / 60, line.start % 60))
+                                        .font(.caption.monospacedDigit()).foregroundStyle(.mint)
+                                    Text(line.text).lineSpacing(5).textSelection(.enabled)
+                                        .foregroundStyle(Color.white.opacity(i == current ? 1 : 0.68))
+                                }
+                                .background {
+                                    if i == current && follow {
+                                        GeometryReader { paragraph in
+                                            Color.clear.preference(key: ActiveParagraphBounds.self,
+                                                value: paragraph.frame(in: .named("transcript")))
+                                        }
+                                    }
+                                }
+                                .id(i)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .coordinateSpace(name: "transcript")
+                    .onPreferenceChange(ActiveParagraphBounds.self) { bounds in
+                        guard follow, let current, !bounds.isNull else { return }
+                        if bounds.maxY <= 0 || bounds.minY >= viewport.size.height {
+                            reader.scrollTo(current, anchor: .top)
                         }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .onChange(of: follow ? current : nil) { index in
+                        if let index { reader.scrollTo(index, anchor: .top) }
+                    }
                 }
-                .simultaneousGesture(DragGesture().onChanged { _ in follow = false })
-                .onChange(of: captions.position) { i in if follow { reader.scrollTo(i, anchor: .top) } }
-                .onChange(of: captions.lines.count) { n in
-                    if follow && n <= captions.position + 1 { reader.scrollTo(n - 1, anchor: .top) }
-                }
-                .onChange(of: follow) { if $0 { reader.scrollTo(captions.position, anchor: .top) } }
             }
-        }.padding().background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
+        }.padding().background(Color(red: 0.05, green: 0.08, blue: 0.12), in: RoundedRectangle(cornerRadius: 16))
     }
 }
 
@@ -339,7 +556,7 @@ final class Radio: NSObject, ObservableObject {
         case podcast = "Podcast"
         case traffic = "VOV Giao thông"
 
-        var displayName: String { self == .traffic ? "VOV Traffic" : rawValue }
+        var displayName: String { self == .podcast ? "BBC News" : (self == .traffic ? "VOV Traffic" : rawValue) }
 
         var station: String {
             if self == .podcast { return "BBC • Global News Podcast" }
@@ -367,6 +584,7 @@ final class Radio: NSObject, ObservableObject {
     func reloadPodcast() {
         captions.stop()
         pause(.idle)
+        PodcastCache.shared.retainPlayback(nil)
         play(forceRefresh: true)
     }
 
@@ -374,6 +592,7 @@ final class Radio: NSObject, ObservableObject {
         guard choice != channel else { return }
         captions.stop()
         pause(.idle)
+        PodcastCache.shared.retainPlayback(nil)
         episode = nil
         interrupted = false
         channel = choice
@@ -381,6 +600,7 @@ final class Radio: NSObject, ObservableObject {
         play()
     }
 
+    @Published private(set) var elapsed = 0
     private var clock: Any?
     private var playback: NSKeyValueObservation?
     private var status: NSKeyValueObservation?
@@ -391,8 +611,8 @@ final class Radio: NSObject, ObservableObject {
         clock = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 1), queue: .main) { [weak self] time in
             Task { @MainActor in
                 guard let self, self.podcast, time.seconds.isFinite else { return }
-                let index = max(0, Int(time.seconds / 45))
-                if self.captions.position != index { self.captions.position = index }
+                self.elapsed = max(0, Int(time.seconds))
+                if self.captions.position != self.elapsed { self.captions.position = self.elapsed }
             }
         }
         playback = player.observe(\.timeControlStatus) { [weak self] _, _ in
@@ -419,6 +639,13 @@ final class Radio: NSObject, ObservableObject {
 
     func startIfIdle() { if state == .idle { play() } }
 
+    func activateLiveRadio(returningFromBackground: Bool) {
+        guard !podcast, !active, !interrupted else { return }
+        if returningFromBackground || state == .idle || state == .failed {
+            play()
+        }
+    }
+
     func toggle() { active ? pause() : play() }
 
     private func play(forceRefresh: Bool = false) {
@@ -440,7 +667,7 @@ final class Radio: NSObject, ObservableObject {
             episode = nil
             updateControls()
             let cache = PodcastCache.shared
-            if !forceRefresh, let saved = cache.latest {
+            if !forceRefresh, let saved = cache.latest, saved.playbackURL.isFileURL {
                 startPodcast(saved)
                 Task { _ = await cache.refresh() }
             } else {
@@ -457,6 +684,8 @@ final class Radio: NSObject, ObservableObject {
     }
 
     private func startPodcast(_ news: Episode) {
+        elapsed = 0
+        PodcastCache.shared.retainPlayback(news)
         episode = news
         captions.prepare(news)
         start(AVPlayerItem(url: news.playbackURL))
@@ -537,33 +766,72 @@ final class Radio: NSObject, ObservableObject {
 @main
 struct RadioApp: App {
     @Environment(\.scenePhase) private var phase
+    @State private var wasInBackground = false
+    @State private var follow = true
     @StateObject private var radio = Radio()
     private let mint = Color(red: 0.45, green: 0.96, blue: 0.79)
     var body: some Scene {
         WindowGroup {
-            VStack(spacing: 14) {
+            VStack(spacing: radio.podcast ? 6 : 14) {
                 Picker("Choose a channel", selection: Binding(get: { radio.channel }, set: radio.select)) {
                     ForEach(Radio.Channel.allCases, id: \.self) { channel in
                         Text(channel.displayName).tag(channel)
                     }
                 }.pickerStyle(.segmented)
-                Label(radio.channel.station, systemImage: radio.podcast ? "headphones" : "antenna.radiowaves.left.and.right")
-                    .font(.headline.monospaced()).foregroundStyle(mint)
                 if radio.podcast {
+                    Text(radio.episode?.title ?? "World news")
+                        .font(.headline).multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity).fixedSize(horizontal: false, vertical: true)
                     if let episode = radio.episode {
-                        Text(episode.title).font(.title2.bold()).multilineTextAlignment(.center).minimumScaleFactor(0.7)
-                        Text(episode.published).font(.subheadline).foregroundStyle(mint)
-                        Transcript(captions: radio.captions).id(episode.url)
+                        Transcript(captions: radio.captions, follow: follow).id(episode.url)
+                            .onAppear { follow = true }
+                            .frame(maxHeight: .infinity)
                     } else {
-                        Text("World news").font(.title2.bold())
+                        Spacer()
                     }
-                    if radio.episode != nil && radio.state != .idle {
-                        Button(action: radio.reloadPodcast) {
-                            Label("Play latest episode", systemImage: "arrow.clockwise")
-                        }
-                        .tint(mint).disabled(radio.state == .loading)
+                    if radio.state == .failed || radio.state == .loading {
+                        Text(radio.state.rawValue).font(.footnote)
                     }
+                    GeometryReader { geometry in
+                        let third = geometry.size.width / 3
+                        HStack(spacing: 0) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                if let episode = radio.episode {
+                                    Text(episode.published).lineLimit(2).minimumScaleFactor(0.8)
+                                    Text(String(format: "%02d:%02d", radio.elapsed / 60, radio.elapsed % 60))
+                                        .monospacedDigit().foregroundStyle(.white)
+                                }
+                            }.padding(.leading, 16).padding(.trailing, 4)
+                                .frame(width: third, alignment: .leading)
+                            Button(action: radio.toggle) {
+                                Image(systemName: radio.active ? "pause.fill" : "play.fill")
+                                    .font(.title3).foregroundStyle(.black)
+                                    .frame(width: third, height: 52).background(mint, in: Capsule())
+                            }.accessibilityLabel(radio.buttonTitle)
+                            HStack(spacing: 0) {
+                                if radio.episode != nil {
+                                    Button { follow.toggle() } label: {
+                                        HStack(spacing: 2) {
+                                            Image(systemName: "text.alignleft").font(.body.bold())
+                                            Image(systemName: "arrow.down").font(.caption.bold())
+                                        }
+                                        .foregroundStyle(follow ? mint : Color.white.opacity(0.65))
+                                        .frame(width: 38, height: 32)
+                                        .background(mint.opacity(follow ? 0.16 : 0), in: RoundedRectangle(cornerRadius: 9))
+                                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                                    }.accessibilityLabel(follow ? "Stop scrolling" : "Follow audio")
+                                    if radio.state != .idle {
+                                        Button(action: radio.reloadPodcast) {
+                                            Image(systemName: "arrow.clockwise").font(.headline).frame(width: 44, height: 44)
+                                        }.accessibilityLabel("Play latest episode").disabled(radio.state == .loading)
+                                    }
+                                }
+                            }.padding(.trailing, 12).frame(width: third, alignment: .trailing)
+                        }.font(.caption).foregroundStyle(mint).tint(mint)
+                    }.frame(height: 52).padding(.horizontal, -16)
                 } else {
+                    Label(radio.channel.station, systemImage: "antenna.radiowaves.left.and.right")
+                        .font(.headline.monospaced()).foregroundStyle(mint)
                     Spacer()
                     ZStack {
                         ForEach(1...4, id: \.self) { i in
@@ -573,19 +841,28 @@ struct RadioApp: App {
                         Image(systemName: "waveform").font(.system(size: 62)).foregroundStyle(mint)
                     }.frame(height: 230)
                     Text(radio.channel.displayName).lineLimit(1).minimumScaleFactor(0.65).font(.system(size: 40, weight: .bold, design: .rounded))
-                }
-                Text(radio.podcast && radio.state == .live ? "Playing podcast" : radio.state.rawValue).foregroundStyle(radio.state == .live ? mint : .white.opacity(0.8))
-                if !radio.podcast || radio.episode == nil { Spacer() }
-                Button(action: radio.toggle) {
-                    Label(radio.buttonTitle, systemImage: radio.active ? "pause.fill" : "play.fill")
-                        .font(.headline).frame(maxWidth: .infinity).padding()
-                        .background(mint, in: Capsule()).foregroundStyle(.black)
+                    Text(radio.state.rawValue).foregroundStyle(radio.state == .live ? mint : .white.opacity(0.8))
+                    Spacer()
+                    Button(action: radio.toggle) {
+                        Label(radio.buttonTitle, systemImage: radio.active ? "pause.fill" : "play.fill")
+                            .font(.headline).frame(maxWidth: .infinity).padding()
+                            .background(mint, in: Capsule()).foregroundStyle(.black)
+                    }
                 }
             }
-            .padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(LinearGradient(colors: [Color(red: 0.04, green: 0.2, blue: 0.24), .black], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
             .preferredColorScheme(.dark)
             .onAppear { radio.startIfIdle() }
+            .onChange(of: phase) { next in
+                if next == .background {
+                    wasInBackground = true
+                } else if next == .active {
+                    radio.activateLiveRadio(returningFromBackground: wasInBackground)
+                    wasInBackground = false
+                }
+            }
             .task(id: phase) {
                 guard phase == .active else { return }
                 while !Task.isCancelled {
