@@ -2,10 +2,27 @@ import SwiftUI
 import AVFoundation
 import MediaPlayer
 
+enum PodcastSource: String, Codable {
+    case bbc, voa
+
+    var feed: URL {
+        switch self {
+        case .bbc: return URL(string: "https://podcasts.files.bbci.co.uk/p02nq0gn.rss")!
+        case .voa: return URL(string: "https://learningenglish.voanews.com/podcast/?zoneId=1689")!
+        }
+    }
+
+    var library: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(self == .bbc ? "BBCNews" : "VOALearningEnglish", isDirectory: true)
+    }
+}
+
 struct Episode: Codable {
     let title: String
     let date: Date
     let url: URL
+    let source: PodcastSource? // Older BBC manifests have no source.
 
     var published: String {
         let format = DateFormatter()
@@ -15,16 +32,19 @@ struct Episode: Codable {
         return format.string(from: date) + " (VN)"
     }
 
-    static func latest() async throws -> Episode {
-        let feed = URL(string: "https://podcasts.files.bbci.co.uk/p02nq0gn.rss")!
+    static func episodes(_ source: PodcastSource) async throws -> [Episode] {
+        let feed = source.feed
         let (data, response) = try await URLSession.shared.data(for: URLRequest(url: feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20))
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-        return try NewsFeed().read(data)
+        return try NewsFeed(source).read(data)
     }
 }
 
 final class NewsFeed: NSObject, XMLParserDelegate {
-    private var latest: Episode?
+    private let source: PodcastSource
+    private var items: [Episode] = []
+
+    init(_ source: PodcastSource) { self.source = source }
     private var inItem = false
     private var title = "", value = ""
     private var audio: URL?
@@ -36,11 +56,11 @@ final class NewsFeed: NSObject, XMLParserDelegate {
         return formatter
     }()
 
-    func read(_ data: Data) throws -> Episode {
+    func read(_ data: Data) throws -> [Episode] {
         let parser = XMLParser(data: data)
         parser.delegate = self
-        guard parser.parse(), let latest else { throw URLError(.cannotParseResponse) }
-        return latest
+        guard parser.parse(), !items.isEmpty else { throw URLError(.cannotParseResponse) }
+        return items.sorted { $0.date > $1.date }
     }
 
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes attrs: [String: String]) {
@@ -71,9 +91,9 @@ final class NewsFeed: NSObject, XMLParserDelegate {
         case "pubDate": date = format.date(from: text)
         case "item":
             inItem = false
-            if !["the happy pod", "the global story", "bonus:", "introducing:"].contains(where: { title.lowercased().hasPrefix($0) }),
-               let audio, let date, date <= Date(), date > (latest?.date ?? .distantPast) {
-                latest = Episode(title: title, date: date, url: audio)
+            if source == .voa || !["the happy pod", "the global story", "bonus:", "introducing:"].contains(where: { title.lowercased().hasPrefix($0) }),
+               let audio, let date, date <= Date() {
+                items.append(Episode(title: title, date: date, url: audio, source: source))
             }
         default: break
         }
@@ -82,12 +102,8 @@ final class NewsFeed: NSObject, XMLParserDelegate {
 
 import Speech
 extension Episode {
-    static var library: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("BBCNews", isDirectory: true)
-    }
     var folder: URL {
-        Self.library.appendingPathComponent("episode-\(Int(date.timeIntervalSince1970))", isDirectory: true)
+        (source ?? .bbc).library.appendingPathComponent("episode-\(Int(date.timeIntervalSince1970))", isDirectory: true)
     }
     var audioFile: URL { folder.appendingPathComponent("audio.mp3") }
     var transcript: URL { folder.appendingPathComponent("transcript.json") }
@@ -99,19 +115,22 @@ extension Episode {
 
 @MainActor
 final class PodcastCache {
-    static let shared = PodcastCache()
+    static let bbc = PodcastCache(.bbc)
+    static let voa = PodcastCache(.voa)
+    private let source: PodcastSource
     private let files = FileManager.default
-    private let manifest = Episode.library.appendingPathComponent("latest.json")
+    private var manifest: URL { source.library.appendingPathComponent("latest.json") }
     private var checking: Task<Episode?, Never>?
     private var checkedAt = Date.distantPast
     private(set) var latest: Episode?
     private var playing: URL?
 
-    private init() {
+    private init(_ source: PodcastSource) {
+        self.source = source
         if let data = try? Data(contentsOf: manifest),
            let saved = try? JSONDecoder().decode(Episode.self, from: data), saved.playbackURL.isFileURL {
             latest = saved
-        } else if let data = UserDefaults.standard.data(forKey: "latestDownloadedBBC"),
+        } else if source == .bbc, let data = UserDefaults.standard.data(forKey: "latestDownloadedBBC"),
                   let saved = try? JSONDecoder().decode(Episode.self, from: data) {
             let cache = files.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             let name = saved.url.lastPathComponent
@@ -138,12 +157,13 @@ final class PodcastCache {
 
     private func cleanUp() {
         guard let latest, latest.playbackURL.isFileURL else { return }
-        let folders = try? files.contentsOfDirectory(at: Episode.library, includingPropertiesForKeys: nil)
+        let folders = try? files.contentsOfDirectory(at: source.library, includingPropertiesForKeys: nil)
         for folder in folders ?? [] where folder.lastPathComponent.hasPrefix("episode-")
             && folder.lastPathComponent != latest.folder.lastPathComponent
             && folder.lastPathComponent != playing?.lastPathComponent {
             try? files.removeItem(at: folder)
         }
+        guard source == .bbc else { return }
         let cache = files.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         for file in (try? files.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)) ?? [] {
             let name = file.lastPathComponent
@@ -160,14 +180,23 @@ final class PodcastCache {
         cleanUp()
     }
 
-    func refresh(force: Bool = false) async -> Episode? {
-        if let checking { return await checking.value }
-        if !force, Date().timeIntervalSince(checkedAt) < 900, let latest { return latest }
+    func refresh(force: Bool = false, selection: Episode? = nil) async -> Episode? {
+        if let checking {
+            let result = await checking.value
+            if selection == nil || result?.url == selection?.url { return result }
+            return await refresh(force: force, selection: selection)
+        }
+        if selection == nil, !force, Date().timeIntervalSince(checkedAt) < 900, let latest { return latest }
         let job = Task<Episode?, Never> {
             defer { checking = nil }
             do {
-                let news = try await Episode.latest()
-                guard news.date > (latest?.date ?? .distantPast) else {
+                let news: Episode
+                if let selection { news = selection }
+                else {
+                    guard let first = try await Episode.episodes(source).first else { return latest }
+                    news = first
+                }
+                guard news.url != latest?.url && (selection != nil || news.date > (latest?.date ?? .distantPast)) else {
                     checkedAt = Date()
                     return latest
                 }
@@ -181,7 +210,8 @@ final class PodcastCache {
                 guard try AVAudioFile(forReading: news.audioFile).length > 0 else { throw URLError(.cannotDecodeContentData) }
                 try commit(news)
                 checkedAt = Date()
-            } catch { NSLog("BBC refresh failed: %@", error.localizedDescription) }
+            } catch { NSLog("Podcast refresh failed: %@", error.localizedDescription)
+                if selection != nil { return nil } }
             return latest
         }
         checking = job
@@ -226,49 +256,48 @@ private actor Recording {
     var duration: Double { Double(file.length) / file.processingFormat.sampleRate }
 }
 
-import NaturalLanguage
+
 
 struct NewsParagraph: Codable {
     let start: Int
     let text: String
 
+    var pauseBefore: Double? = nil
+
     static func group(_ words: [NewsParagraph]) -> [NewsParagraph] {
-        guard !words.isEmpty else { return [] }
-        let text = words.map(\.text).joined(separator: " ")
-        let tokenizer = NLTokenizer(unit: .sentence)
-        tokenizer.setLanguage(.english)
-        tokenizer.string = text
-        // Only split where the sentence tokenizer and final punctuation agree.
-        let spans = text.split(separator: " ")
-        var boundaries: [Int] = []
-        var count = 0
-        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-            while count < spans.count && spans[count].endIndex <= range.upperBound {
-                count += 1
-            }
-            guard count > 0, count < spans.count,
-                  text[spans[count - 1].endIndex..<range.upperBound].allSatisfy({ $0.isWhitespace }) else { return true }
-            let ending = spans[count - 1].reversed().first { !"”’\"')]}»".contains($0) }
-            if let ending, ".!?…".contains(ending) { boundaries.append(count) }
-            return true
-        }
+        let titles = ["mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "e.g.", "i.e."]
+        let quotes = CharacterSet(charactersIn: "“”‘’\"'()[]{}«»")
+        let starters: Set<String> = ["i", "we", "he", "she", "it", "they", "you", "this", "that",
+            "these", "those", "the", "there", "what", "why", "how", "who", "where", "when",
+            "meanwhile", "however", "now", "today", "here", "yes", "no", "i'm", "it's", "we're"]
+        let connectors: Set<String> = ["and", "or", "but", "because", "which", "while", "although", "of", "to"]
+        let continuations = connectors.union(["a", "an", "the", "in", "on", "for", "with", "from", "by", "if", "that"])
         var result: [NewsParagraph] = []
         var first = 0
-        var cursor = 0
         while first < words.count {
             let start = words[first].start
-            var end = words.count
-            if words[words.count - 1].start - start > 35 {
-                var distance = Int.max
-                while cursor < boundaries.count {
-                    let candidate = boundaries[cursor]
-                    let delta = abs(words[candidate].start - start - 30)
-                    if delta > distance { break }
-                    end = candidate
-                    distance = delta
-                    cursor += 1
-                    if words[candidate].start - start >= 30 { break }
+            var end = first + 1
+            while end < words.count {
+                let previous = words[end - 1].text.trimmingCharacters(in: quotes)
+                let next = words[end].text.trimmingCharacters(in: quotes)
+                let pause = words[end].pauseBefore ?? 0
+                let last = previous.last ?? " "
+                let lower = previous.lowercased()
+                let initial = previous.count == 2 && previous.first?.isUppercase == true && last == "."
+                let acronym = previous.hasSuffix(".") && previous.dropLast().contains(".") &&
+                    previous.first?.isLetter == true
+                let startsSentence = starters.contains(next.lowercased())
+                if "!?…".contains(last) { break }
+                if last == "." {
+                    if !titles.contains(lower) && !initial &&
+                        (!acronym || startsSentence || pause >= 0.65) { break }
+                } else if !",;:—–-".contains(last) && !continuations.contains(lower) &&
+                            !connectors.contains(next.lowercased()) {
+                    // A pause alone may be hesitation within a clause.
+                    if (pause >= 0.5 && startsSentence) ||
+                        (pause >= 0.85 && next.first?.isUppercase == true) { break }
                 }
+                end += 1
             }
             result.append(NewsParagraph(start: start, text: words[first..<end].map(\.text).joined(separator: " ")))
             first = end
@@ -276,16 +305,19 @@ struct NewsParagraph: Codable {
         return result
     }
 
-    static func tokens(_ text: String, clip: Range<Int>, core: Range<Int>, timing: [(Int, Int)]) -> [NewsParagraph] {
+    static func tokens(_ text: String, clip: Range<Int>, core: Range<Int>, timing: [(Int, Double, Double)]) -> [NewsParagraph] {
         let words = text.split(whereSeparator: { $0.isWhitespace })
         var index = 0
         return words.enumerated().compactMap { i, word in
             let location = word.startIndex.utf16Offset(in: text)
             while index + 1 < timing.count && timing[index + 1].0 <= location { index += 1 }
-            let time = (timing.last?.1 ?? 0) > 0 ? timing[index].1 : i * clip.count / words.count
+            let timed = (timing.last?.1 ?? 0) > 0
+            let time = timed ? Int(timing[index].1) : i * clip.count / words.count
             let start = clip.lowerBound + time
             guard core.contains(start) else { return nil }
-            return NewsParagraph(start: start, text: String(word))
+            let pause = timed && index > 0 && timing[index].0 == location
+                ? max(0, timing[index].1 - timing[index - 1].2) : nil
+            return NewsParagraph(start: start, text: String(word), pauseBefore: pause)
         }
     }
 
@@ -354,14 +386,14 @@ final class Captions: ObservableObject {
         stop()
         lines = []
         position = 0
-        let paragraphCache = episode.transcript
+        let paragraphCache = episode.transcript.appendingPathExtension("v3")
         if let data = try? Data(contentsOf: paragraphCache),
            let saved = try? JSONDecoder().decode([NewsParagraph].self, from: data), !saved.isEmpty {
             lines = saved
             hint = "Full transcript ready"
             return
         }
-        let progress = episode.progress
+        let progress = episode.progress.appendingPathExtension("v2")
         var parts = (try? JSONDecoder().decode([Int: [NewsParagraph]].self,
             from: Data(contentsOf: progress))) ?? [:]
         func restoredLines() -> [NewsParagraph] {
@@ -378,7 +410,7 @@ final class Captions: ObservableObject {
                 hint = "Allow Speech Recognition in Settings, then reopen the podcast."
                 return
             }
-            guard let recognizer = ["en-GB", "en-US"].compactMap({ SFSpeechRecognizer(locale: Locale(identifier: $0)) })
+            guard let recognizer = (episode.source == .voa ? ["en-US", "en-GB"] : ["en-GB", "en-US"]).compactMap({ SFSpeechRecognizer(locale: Locale(identifier: $0)) })
                 .first(where: { $0.supportsOnDeviceRecognition && $0.isAvailable }) else {
                 hint = "Turn on English dictation on your iPhone, then reopen the podcast."
                 return
@@ -464,7 +496,7 @@ final class Captions: ObservableObject {
         let job = recognizer.recognitionTask(with: request) { result, error in
             if let result, result.isFinal {
                 let transcript = result.bestTranscription
-                let timing = transcript.segments.map { ($0.substringRange.location, Int($0.timestamp)) }
+                let timing = transcript.segments.map { ($0.substringRange.location, $0.timestamp, $0.timestamp + $0.duration) }
                 output.yield(NewsParagraph.tokens(transcript.formattedString, clip: clip, core: core, timing: timing))
                 output.finish()
             } else if error != nil { output.finish() }
@@ -554,11 +586,13 @@ final class Radio: NSObject, ObservableObject {
     enum Channel: String, CaseIterable {
         case english = "English 24/7"
         case podcast = "Podcast"
+        case voa = "VOA"
         case traffic = "VOV Giao thông"
 
         var displayName: String { self == .podcast ? "BBC News" : (self == .traffic ? "VOV Traffic" : rawValue) }
 
         var station: String {
+            if self == .voa { return "VOA Learning English" }
             if self == .podcast { return "BBC • Global News Podcast" }
             return self == .english ? "VOV5 • FM 104 MHz" : "Hanoi • FM 91 MHz"
         }
@@ -573,7 +607,16 @@ final class Radio: NSObject, ObservableObject {
 
     @Published private(set) var episode: Episode?
     private var loading: Task<Void, Never>?
-    var podcast: Bool { channel == .podcast }
+    var podcast: Bool { channel == .podcast || channel == .voa }
+    private var podcastCache: PodcastCache { channel == .voa ? .voa : .bbc }
+
+    func chooseVOA(_ item: Episode) {
+        guard channel == .voa, state != .loading else { return }
+        captions.stop()
+        pause(.idle)
+        podcastCache.retainPlayback(nil)
+        play(selection: item)
+    }
     var buttonTitle: String {
         if active { return "Pause" }
         if canResume { return "Resume" }
@@ -584,7 +627,7 @@ final class Radio: NSObject, ObservableObject {
     func reloadPodcast() {
         captions.stop()
         pause(.idle)
-        PodcastCache.shared.retainPlayback(nil)
+        podcastCache.retainPlayback(nil)
         play(forceRefresh: true)
     }
 
@@ -592,7 +635,7 @@ final class Radio: NSObject, ObservableObject {
         guard choice != channel else { return }
         captions.stop()
         pause(.idle)
-        PodcastCache.shared.retainPlayback(nil)
+        podcastCache.retainPlayback(nil)
         episode = nil
         interrupted = false
         channel = choice
@@ -648,7 +691,7 @@ final class Radio: NSObject, ObservableObject {
 
     func toggle() { active ? pause() : play() }
 
-    private func play(forceRefresh: Bool = false) {
+    private func play(forceRefresh: Bool = false, selection: Episode? = nil) {
         guard !active else { return }
         interrupted = false
         do {
@@ -666,13 +709,13 @@ final class Radio: NSObject, ObservableObject {
         } else if podcast {
             episode = nil
             updateControls()
-            let cache = PodcastCache.shared
-            if !forceRefresh, let saved = cache.latest, saved.playbackURL.isFileURL {
+            let cache = podcastCache
+            if selection == nil, !forceRefresh, let saved = cache.latest, saved.playbackURL.isFileURL {
                 startPodcast(saved)
-                Task { _ = await cache.refresh() }
+                if channel == .podcast { Task { _ = await cache.refresh() } }
             } else {
                 loading = Task { [weak self] in
-                    let news = await cache.refresh(force: forceRefresh)
+                    let news = await cache.refresh(force: forceRefresh, selection: selection)
                     guard !Task.isCancelled else { return }
                     guard let news else { self?.pause(.failed); return }
                     self?.startPodcast(news)
@@ -685,7 +728,7 @@ final class Radio: NSObject, ObservableObject {
 
     private func startPodcast(_ news: Episode) {
         elapsed = 0
-        PodcastCache.shared.retainPlayback(news)
+        podcastCache.retainPlayback(news)
         episode = news
         captions.prepare(news)
         start(AVPlayerItem(url: news.playbackURL))
@@ -767,6 +810,7 @@ final class Radio: NSObject, ObservableObject {
 struct RadioApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var wasInBackground = false
+    @State private var archive = false
     @State private var follow = true
     @StateObject private var radio = Radio()
     private let mint = Color(red: 0.45, green: 0.96, blue: 0.79)
@@ -775,11 +819,19 @@ struct RadioApp: App {
             VStack(spacing: radio.podcast ? 6 : 14) {
                 Picker("Choose a channel", selection: Binding(get: { radio.channel }, set: radio.select)) {
                     ForEach(Radio.Channel.allCases, id: \.self) { channel in
-                        Text(channel.displayName).tag(channel)
+                        Text(channel == .podcast ? "BBC" : channel == .traffic ? "Traffic" : channel.displayName).tag(channel)
                     }
                 }.pickerStyle(.segmented)
                 if radio.podcast {
-                    Text(radio.episode?.title ?? "World news")
+                    if radio.channel == .voa {
+                        Button { archive = true } label: {
+                            Label("VOA Learning English · Episodes", systemImage: "list.bullet")
+                                .font(.subheadline.bold())
+                        }
+                        .tint(mint).disabled(radio.state == .loading)
+                        .sheet(isPresented: $archive) { VOAArchive(select: radio.chooseVOA) }
+                    }
+                    Text(radio.episode?.title ?? radio.channel.station)
                         .font(.headline).multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity).fixedSize(horizontal: false, vertical: true)
                     if let episode = radio.episode {
@@ -866,10 +918,43 @@ struct RadioApp: App {
             .task(id: phase) {
                 guard phase == .active else { return }
                 while !Task.isCancelled {
-                    _ = await PodcastCache.shared.refresh(force: true)
+                    _ = await PodcastCache.bbc.refresh(force: true)
                     try? await Task.sleep(nanoseconds: 900_000_000_000)
                 }
             }
         }
+    }
+}
+
+private struct VOAArchive: View {
+    let select: (Episode) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var episodes: [Episode] = []
+    @State private var failed = false
+
+    var body: some View {
+        NavigationStack {
+            List(episodes, id: \.url) { item in
+                Button(item.title) {
+                    dismiss()
+                    select(item)
+                }
+            }
+            .overlay {
+                if failed { Text("Could not load episodes. Pull down to retry.") }
+                else if episodes.isEmpty { ProgressView() }
+            }
+            .navigationTitle("VOA Learning English")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Close") { dismiss() } }
+            .task { await load() }
+            .refreshable { await load() }
+        }
+    }
+
+    private func load() async {
+        failed = false
+        do { episodes = try await Episode.episodes(.voa) }
+        catch { failed = episodes.isEmpty }
     }
 }
