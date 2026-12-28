@@ -24,6 +24,14 @@ struct Episode: Codable {
     let url: URL
     let source: PodcastSource? // Older BBC manifests have no source.
 
+    // These exact VOA files contain silence, including over 15 minutes at the start of March 24.
+    var unusableRecording: Bool {
+        guard source == .voa else { return false }
+        return [22, 23, 24, 25, 26, 30, 31].contains {
+            url.lastPathComponent == "202503\($0)-003003-vle122-program_hq.mp3"
+        }
+    }
+
     var published: String {
         let format = DateFormatter()
         format.timeZone = TimeZone(identifier: "Asia/Ho_Chi_Minh")
@@ -93,7 +101,8 @@ final class NewsFeed: NSObject, XMLParserDelegate {
             inItem = false
             if source == .voa || !["the happy pod", "the global story", "bonus:", "introducing:"].contains(where: { title.lowercased().hasPrefix($0) }),
                let audio, let date, date <= Date() {
-                items.append(Episode(title: title, date: date, url: audio, source: source))
+                let item = Episode(title: title, date: date, url: audio, source: source)
+                if !item.unusableRecording { items.append(item) }
             }
         default: break
         }
@@ -113,6 +122,30 @@ extension Episode {
     }
 }
 
+// Valid MP3 headers and duration do not guarantee an audible programme.
+private func hasAudibleOpening(_ url: URL) async throws -> Bool {
+    let file = try AVAudioFile(forReading: url)
+    let format = file.processingFormat
+    guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192),
+          let channels = buffer.floatChannelData else { throw URLError(.cannotDecodeContentData) }
+    let limit = min(file.length, AVAudioFramePosition(format.sampleRate * 60))
+    var audibleFrames = 0
+    while file.framePosition < limit {
+        try file.read(into: buffer)
+        let count = Int(buffer.frameLength)
+        if count == 0 { break }
+        for channel in 0..<Int(format.channelCount) {
+            let samples = UnsafeBufferPointer(start: channels[channel], count: count)
+            if samples.contains(where: { abs($0) > 0.01 }) {
+                audibleFrames += count
+                break
+            }
+        }
+        if Double(audibleFrames) >= format.sampleRate { return true }
+    }
+    return false
+}
+
 @MainActor
 final class PodcastCache {
     static let bbc = PodcastCache(.bbc)
@@ -128,7 +161,7 @@ final class PodcastCache {
     private init(_ source: PodcastSource) {
         self.source = source
         if let data = try? Data(contentsOf: manifest),
-           let saved = try? JSONDecoder().decode(Episode.self, from: data), saved.playbackURL.isFileURL {
+           let saved = try? JSONDecoder().decode(Episode.self, from: data), !saved.unusableRecording, saved.playbackURL.isFileURL {
             latest = saved
         } else if source == .bbc, let data = UserDefaults.standard.data(forKey: "latestDownloadedBBC"),
                   let saved = try? JSONDecoder().decode(Episode.self, from: data) {
@@ -180,6 +213,22 @@ final class PodcastCache {
         cleanUp()
     }
 
+    private func download(_ news: Episode) async throws -> Bool {
+        let (temp, response) = try await URLSession.shared.download(from: news.url)
+        defer { try? files.removeItem(at: temp) }
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              response.mimeType?.hasPrefix("audio/") == true else { throw URLError(.badServerResponse) }
+        try files.createDirectory(at: news.folder, withIntermediateDirectories: true)
+        if files.fileExists(atPath: news.audioFile.path) { try files.removeItem(at: news.audioFile) }
+        try files.moveItem(at: temp, to: news.audioFile)
+        guard try AVAudioFile(forReading: news.audioFile).length > 0 else { throw URLError(.cannotDecodeContentData) }
+        if source == .voa, try await !hasAudibleOpening(news.audioFile) {
+            try files.removeItem(at: news.audioFile)
+            return false
+        }
+        return true
+    }
+
     func refresh(force: Bool = false, selection: Episode? = nil) async -> Episode? {
         if let checking {
             let result = await checking.value
@@ -190,26 +239,22 @@ final class PodcastCache {
         let job = Task<Episode?, Never> {
             defer { checking = nil }
             do {
-                let news: Episode
-                if let selection { news = selection }
-                else {
-                    guard let first = try await Episode.episodes(source).first else { return latest }
-                    news = first
-                }
-                guard news.url != latest?.url && (selection != nil || news.date > (latest?.date ?? .distantPast)) else {
+                let candidates: [Episode]
+                if let selection { candidates = [selection] }
+                else { candidates = try await Episode.episodes(source) }
+                for news in candidates {
+                    if news.url == latest?.url || (selection == nil && news.date <= (latest?.date ?? .distantPast)) {
+                        checkedAt = Date()
+                        return latest
+                    }
+                    guard try await download(news) else {
+                        if selection != nil { return nil }
+                        continue
+                    }
+                    try commit(news)
                     checkedAt = Date()
-                    return latest
+                    break
                 }
-                let (temp, response) = try await URLSession.shared.download(from: news.url)
-                defer { try? files.removeItem(at: temp) }
-                guard (response as? HTTPURLResponse)?.statusCode == 200,
-                      response.mimeType?.hasPrefix("audio/") == true else { throw URLError(.badServerResponse) }
-                try files.createDirectory(at: news.folder, withIntermediateDirectories: true)
-                if files.fileExists(atPath: news.audioFile.path) { try files.removeItem(at: news.audioFile) }
-                try files.moveItem(at: temp, to: news.audioFile)
-                guard try AVAudioFile(forReading: news.audioFile).length > 0 else { throw URLError(.cannotDecodeContentData) }
-                try commit(news)
-                checkedAt = Date()
             } catch { NSLog("Podcast refresh failed: %@", error.localizedDescription)
                 if selection != nil { return nil } }
             return latest
